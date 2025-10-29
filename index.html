@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>YOLOv8 ONNX 模型 Web 測試 - 物件偵測實作</title>
+    
+    <!-- 載入 ONNX Runtime 全域 UMD 版本 -->
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.1/dist/ort.min.js"></script>
+    
+    <style>
+        body { font-family: 'Inter', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin: 30px; background-color: #f4f7f6; }
+        .container { max-width: 800px; margin: 0 auto; padding: 20px; background-color: #fff; border-radius: 12px; box-shadow: 0 6px 15px rgba(0, 0, 0, 0.15); }
+        h1 { color: #007bff; margin-bottom: 10px; font-weight: 700; }
+        .warning { color: #218838; font-weight: 600; margin-bottom: 20px; } 
+        input[type="file"], button { padding: 12px 20px; margin: 8px 8px 8px 0; border-radius: 8px; cursor: pointer; transition: all 0.3s; font-size: 16px; font-weight: 500; }
+        button { background-color: #28a745; color: white; border: none; box-shadow: 0 4px 6px rgba(40, 167, 69, 0.3); }
+        button:hover { background-color: #218838; transform: translateY(-1px); box-shadow: 0 6px 8px rgba(40, 167, 69, 0.4); }
+        button:disabled { opacity: 0.6; cursor: not-allowed; } 
+        #output { margin-top: 25px; border: 1px solid #ced4da; padding: 15px; background-color: #e9ecef; text-align: left; overflow-x: auto; font-family: monospace; border-radius: 8px; }
+        #outputCanvas { margin-top: 20px; border: 3px solid #007bff; max-width: 100%; display: block; margin-left: auto; margin-right: auto; border-radius: 8px; }
+        .loading { border: 4px solid #f3f3f3; border-top: 4px solid #3498db; border-radius: 50%; width: 20px; height: 20px; animation: spin 2s linear infinite; display: inline-block; vertical-align: middle; margin-right: 10px; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        
+        /* 滑桿樣式 */
+        .threshold-group { margin-bottom: 15px; display: flex; justify-content: center; gap: 30px; }
+        .threshold-group div { text-align: center; width: 180px; }
+        .slider-wrapper { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 5px; }
+        .slider-wrapper input[type="range"] { flex-grow: 1; margin: 0; }
+        .slider-wrapper span { font-weight: 600; color: #007bff; width: 40px; text-align: right; }
+        
+        /* 隱藏模型輸入欄位，使用按鈕觸發 */
+        #modelUpload { display: none; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>YOLOv8 ONNX Web 測試工具</h1>
+        <p class="warning">模型已配置 **WebAssembly (Wasm)** 執行器，確保最高的運算符相容性。</p>
+        
+        <!-- 檔案上傳 (隱藏，由按鈕觸發) -->
+        <input type="file" id="modelUpload" accept=".onnx,.bin">
+
+        <label for="imageUpload" style="font-weight: 600; display: block; margin-bottom: 5px;">步驟 2: 上傳圖片</label>
+        <input type="file" id="imageUpload" accept="image/*" onchange="resetOutput()">
+
+        <!-- 閾值控制面板 (使用滑桿) -->
+        <div class="threshold-group">
+            <div>
+                <label for="confThresholdInput">置信度閾值 (Conf.)</label>
+                <div class="slider-wrapper">
+                    <input type="range" id="confThresholdInput" value="0.50" min="0.01" max="1.0" step="0.01" oninput="document.getElementById('confValue').textContent=this.value">
+                    <span id="confValue">0.50</span>
+                </div>
+            </div>
+            <div>
+                <label for="iouThresholdInput">NMS IOU 閾值</label>
+                <div class="slider-wrapper">
+                    <input type="range" id="iouThresholdInput" value="0.45" min="0.01" max="1.0" step="0.01" oninput="document.getElementById('iouValue').textContent=this.value">
+                    <span id="iouValue">0.45</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- 修正載入按鈕：觸發檔案選擇 -->
+        <button onclick="triggerModelUpload()" id="loadButton">步驟 1: 選擇並載入 ONNX 模型</button>
+        <button onclick="runInference()" id="runButton" disabled>運行偵測 (512x512)</button>
+        
+        <canvas id="outputCanvas" width="512" height="512"></canvas>
+        
+        <pre id="output">狀態: 請點擊按鈕選擇 ONNX 模型檔案。</pre>
+    </div>
+
+<script>
+    // --- 核心模型參數設定 ---
+    const INPUT_SIZE = 512;
+    // 根據您成功訓練的 3 個類別名稱和順序進行修正
+    const CLASS_NAMES = ['human', 'cat', 'dog']; 
+    const COLORS = ['#FF6633', '#3366E6', '#FF1A66', '#99FF99', '#B34D4D', '#80B300', '#FF99E6', '#66991A', '#FF1A66'];
+
+    // --- DOM 元素與狀態 ---
+    const canvas = document.getElementById('outputCanvas');
+    const ctx = canvas.getContext('2d');
+    const outputElem = document.getElementById('output');
+    
+    // DOM 元素
+    const modelUpload = document.getElementById('modelUpload');
+    const loadButton = document.getElementById('loadButton');
+    const runButton = document.getElementById('runButton');
+    const confThresholdInput = document.getElementById('confThresholdInput');
+    const iouThresholdInput = document.getElementById('iouThresholdInput');
+    
+    let ort_session = null;
+    let modelLoaded = false;
+    let originalImage = null; 
+
+    // --- 檔案選擇與載入流程控制 ---
+
+    // 點擊按鈕時觸發隱藏的檔案選擇框
+    function triggerModelUpload() {
+        modelUpload.click();
+    }
+
+    // 當檔案選擇框的內容改變 (使用者選擇了檔案) 時，自動執行載入
+    modelUpload.addEventListener('change', loadModel);
+
+    // --- 輔助函式 ---
+
+    function resetOutput() {
+        outputElem.textContent = '狀態: 已選擇圖片，等待運行...';
+        // 清除畫布
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (originalImage) {
+            // 重新繪製原始圖片
+            ctx.drawImage(originalImage, 0, 0, canvas.width, canvas.height);
+        }
+    }
+
+    // 圖像預處理：歸一化 (0-1) 和 NCHW 轉換
+    function preprocessImage(imgElement) {
+        const tempCanvas = document.createElement('canvas');
+        const tempCtx = tempCanvas.getContext('2d');
+        tempCanvas.width = INPUT_SIZE;
+        tempCanvas.height = INPUT_SIZE;
+        tempCtx.drawImage(imgElement, 0, 0, INPUT_SIZE, INPUT_SIZE);
+
+        const imageData = tempCtx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
+        // ONNX/NCHW 格式: (Batch, Channel, Height, Width) -> [1, 3, 512, 512]
+        const inputData = new Float32Array(3 * INPUT_SIZE * INPUT_SIZE);
+        
+        // HWC -> CHW 轉換
+        for (let y = 0; y < INPUT_SIZE; y++) {
+            for (let x = 0; x < INPUT_SIZE; x++) {
+                const pixel_index = (y * INPUT_SIZE + x) * 4;
+                const index_chw = y * INPUT_SIZE + x;
+                
+                // R G B (歸一化 0-255 -> 0-1)
+                inputData[0 * INPUT_SIZE * INPUT_SIZE + index_chw] = imageData[pixel_index + 0] / 255.0; // R 通道
+                inputData[1 * INPUT_SIZE * INPUT_SIZE + index_chw] = imageData[pixel_index + 1] / 255.0; // G 通道
+                inputData[2 * INPUT_SIZE * INPUT_SIZE + index_chw] = imageData[pixel_index + 2] / 255.0; // B 通道
+            }
+        }
+        // 輸出 NCHW 格式
+        return new ort.Tensor('float32', inputData, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+    }
+
+    // 將 YOLO 的中心點/寬高 (xywh) 格式轉換為邊角 (x1y1x2y2) 格式
+    function xywh2xyxy(x) {
+        let x1 = x[0] - x[2] / 2;
+        let y1 = x[1] - x[3] / 2;
+        let x2 = x[0] + x[2] / 2;
+        let y2 = x[1] + x[3] / 2;
+        return [x1, y1, x2, y2];
+    }
+
+    // 計算兩個邊界框之間的 IOU (Intersection Over Union)
+    function iou(box1, box2) {
+        const x1 = Math.max(box1[0], box2[0]);
+        const y1 = Math.max(box1[1], box2[1]);
+        const x2 = Math.min(box1[2], box2[2]);
+        const y2 = Math.min(box1[3], box2[3]);
+        
+        // 交集面積 (Intersection)
+        const intersection = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+        
+        // 聯集面積 (Union)
+        const area1 = (box1[2] - box1[0]) * (box1[3] - box1[1]);
+        const area2 = (box2[2] - box2[0]) * (box2[3] - box2[1]);
+        const union = area1 + area2 - intersection;
+        
+        return intersection / union;
+    }
+
+    // NMS (非極大值抑制) 演算法
+    function nonMaxSuppression(boxes, scores, iouThreshold) {
+        if (boxes.length === 0) return [];
+
+        // 步驟 1: 根據分數降序排序
+        const indices = scores.map((s, i) => i).sort((a, b) => scores[b] - scores[a]);
+        
+        const selected = [];
+        while (indices.length > 0) {
+            const current = indices.shift();
+            selected.push(current);
+
+            // 移除與當前選定框 IOU 過高的框
+            const remainingIndices = [];
+            for (const next of indices) {
+                if (iou(boxes[current], boxes[next]) < iouThreshold) {
+                    remainingIndices.push(next);
+                }
+            }
+            indices.splice(0, indices.length, ...remainingIndices);
+        }
+        return selected;
+    }
+
+    // 解析 YOLOv8 模型輸出並應用 NMS
+    function processOutput(outputTensor, originalWidth, originalHeight, confThreshold) {
+        const output = outputTensor.data;
+        const numBoxes = outputTensor.dims[2]; // 5376
+        const numClasses = CLASS_NAMES.length; // 3
+        
+        let maxGlobalConfidence = 0; 
+        
+        const boxes = [];
+        const scores = [];
+        const finalDetections = [];
+        
+        // -------------------------------------------------------------
+        // 1. 解碼並篩選置信度 (Confidence Thresholding)
+        // -------------------------------------------------------------
+        
+        for (let i = 0; i < numBoxes; i++) {
+            // 7-dim YOLOv8 輸出格式：[x, y, w, h, class_0_score, class_1_score, class_2_score]
+            
+            // 獲取類別分數：從索引 4 開始
+            let maxScore = 0;
+            let maxClassId = -1;
+            
+            for (let j = 0; j < numClasses; j++) {
+                // 索引從 4 開始，對應 class_0, class_1, class_2
+                const classScore = output[(4 + j) * numBoxes + i]; 
+                if (classScore > maxScore) {
+                    maxScore = classScore;
+                    maxClassId = j;
+                }
+            }
+            
+            // 最終置信度 = 最高類別分數 (假設 obj_conf 已經融合在類別分數中)
+            const finalConfidence = maxScore;
+            
+            // 偵錯：更新最大置信度
+            maxGlobalConfidence = Math.max(maxGlobalConfidence, finalConfidence);
+
+            if (finalConfidence >= confThreshold) {
+                // 座標 (x_center, y_center, width, height) - 索引 0, 1, 2, 3
+                const x_center = output[0 * numBoxes + i];
+                const y_center = output[1 * numBoxes + i];
+                const width = output[2 * numBoxes + i];
+                const height = output[3 * numBoxes + i];
+                
+                // 轉換為 [x1, y1, x2, y2] 格式，並正規化到 0-1
+                const [x1, y1, x2, y2] = xywh2xyxy([
+                    x_center / INPUT_SIZE, 
+                    y_center / INPUT_SIZE, 
+                    width / INPUT_SIZE, 
+                    height / INPUT_SIZE
+                ]);
+
+                boxes.push([x1, y1, x2, y2]);
+                scores.push(finalConfidence);
+                finalDetections.push({ box: [x1, y1, x2, y2], score: finalConfidence, classId: maxClassId });
+            }
+        }
+        
+        // -------------------------------------------------------------
+        // 2. 應用 NMS (Non-Max Suppression)
+        // -------------------------------------------------------------
+        
+        const finalBoxes = [];
+        const tempScores = finalDetections.map(d => d.score);
+        const tempBoxes = finalDetections.map(d => d.box);
+
+        const iouThreshold = parseFloat(iouThresholdInput.value);
+        const indices = nonMaxSuppression(tempBoxes, tempScores, iouThreshold);
+        
+        // -------------------------------------------------------------
+        // 3. 處理最終輸出
+        // -------------------------------------------------------------
+        
+        for (const index of indices) {
+            const detection = finalDetections[index];
+            const [x1_norm, y1_norm, x2_norm, y2_norm] = detection.box;
+
+            // 縮放座標到畫布實際像素
+            finalBoxes.push({
+                box: [
+                    x1_norm * originalWidth,
+                    y1_norm * originalHeight,
+                    (x2_norm - x1_norm) * originalWidth, // 寬度
+                    (y2_norm - y1_norm) * originalHeight // 高度
+                ],
+                score: detection.score,
+                classId: detection.classId,
+                className: CLASS_NAMES[detection.classId]
+            });
+        }
+        
+        // 返回結果和最大置信度，用於 UI 偵錯
+        return { detections: finalBoxes, maxGlobalConfidence: maxGlobalConfidence };
+    }
+
+    // 在畫布上繪製邊界框
+    function drawBoxes(detections) {
+        ctx.strokeStyle = '#FF0000';
+        ctx.lineWidth = 3;
+        ctx.font = '16px Inter, sans-serif';
+
+        detections.forEach(d => {
+            const [x, y, w, h] = d.box;
+            const color = COLORS[d.classId % COLORS.length];
+
+            // 繪製邊框
+            ctx.strokeStyle = color;
+            ctx.strokeRect(x, y, w, h);
+
+            // 繪製標籤背景
+            const label = `${d.className} (${(d.score * 100).toFixed(1)}%)`;
+            const textWidth = ctx.measureText(label).width;
+            
+            ctx.fillStyle = color;
+            ctx.fillRect(x, y - 20, textWidth + 10, 20);
+
+            // 繪製標籤文字
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(label, x + 5, y - 5);
+        });
+    }
+
+
+    // --- 核心載入與運行邏輯 ---
+
+    // 步驟 1: 載入模型 (從上傳的檔案)
+    async function loadModel() {
+        const modelFile = modelUpload.files[0];
+        if (!modelFile) {
+            outputElem.innerHTML = '🚨 請先選擇一個 ONNX 模型檔案 (.onnx 或 .bin)。';
+            return;
+        }
+
+        loadButton.disabled = true;
+        runButton.disabled = true;
+        outputElem.innerHTML = `<span class="loading"></span> 狀態: 正在讀取檔案 (${modelFile.name}) 並嘗試載入模型...`;
+
+        try {
+            // 使用 FileReader 讀取檔案內容為 ArrayBuffer
+            const arrayBuffer = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (e) => resolve(e.target.result);
+                reader.onerror = (e) => reject(new Error("檔案讀取失敗"));
+                reader.readAsArrayBuffer(modelFile);
+            });
+
+            // *** 關鍵修復點：只使用 Wasm 確保最高的運算符相容性 ***
+            // 將 ArrayBuffer 傳遞給 create 函式
+            ort_session = await ort.InferenceSession.create(arrayBuffer, {
+                executionProviders: ["wasm"] 
+            });
+            
+            modelLoaded = true;
+            loadButton.disabled = true; // 載入成功後禁用載入按鈕
+            runButton.disabled = false;
+            outputElem.innerHTML = `✅ 狀態: 模型 **${modelFile.name}** 載入成功！請上傳圖片並點擊運行偵測。`;
+        } catch (e) {
+            loadButton.disabled = false; // 載入失敗後允許重試
+            runButton.disabled = true;
+            outputElem.innerHTML = '🚨 載入失敗！模型圖解析錯誤或不支援的運算符。詳細錯誤: ' + e.message;
+            console.error('ONNX Load Error (ORT):', e);
+        }
+    }
+
+    // 步驟 2: 運行推理
+    async function runInference() {
+        if (!modelLoaded) {
+            outputElem.innerHTML = '🚨 狀態: 模型尚未載入，請先點擊「載入 ONNX 模型」。';
+            return;
+        }
+        
+        const file = document.getElementById('imageUpload').files[0];
+        if (!file) {
+            outputElem.innerHTML = '狀態: 請先選擇圖片檔案。';
+            return;
+        }
+        
+        // 讀取當前閾值
+        const confThreshold = parseFloat(confThresholdInput.value);
+
+        outputElem.innerHTML = '<span class="loading"></span> 狀態: 正在預處理並運行推理... (請稍候)';
+        runButton.disabled = true; // 推理中禁用按鈕
+
+        originalImage = new Image();
+        originalImage.onload = async () => {
+            // 設定畫布尺寸為原始圖片尺寸
+            canvas.width = originalImage.width;
+            canvas.height = originalImage.height;
+            ctx.drawImage(originalImage, 0, 0, canvas.width, canvas.height);
+
+            // 預處理 (將圖片縮放到 512x512 並轉換為張量)
+            const inputTensor = preprocessImage(originalImage); 
+            const feeds = {images: inputTensor}; // 輸入名稱 'images'
+
+            let detections = [];
+            let inferenceTime = 0;
+            let maxConfidence = 0;
+            
+            try {
+                const start = performance.now();
+                const results = await ort_session.run(feeds); 
+                inferenceTime = performance.now() - start;
+                
+                const outputTensor = results[Object.keys(results)[0]]; 
+                
+                // 運行後處理 (解碼、NMS)
+                const processingResult = processOutput(outputTensor, originalImage.width, originalImage.height, confThreshold);
+                
+                detections = processingResult.detections;
+                maxConfidence = processingResult.maxGlobalConfidence;
+                
+                // 繪製結果
+                drawBoxes(detections);
+                runButton.disabled = false; // 推理完成後重新啟用
+
+                outputElem.innerHTML = `
+✅ 狀態: 推理完成！
+模型輸出形狀 (Shape): [${outputTensor.dims.join(', ')}]
+🔍 **偵測結果:** ${detections.length} 個物件
+🚩 **最大置信度:** ${maxConfidence.toFixed(4)} (用於偵錯)
+⏱️ **推理時間:** ${inferenceTime.toFixed(2)} ms
+`;
+            } catch (e) {
+                runButton.disabled = false; // 推理失敗後重新啟用
+                outputElem.innerHTML = '🚨 推理運行失敗！錯誤: ' + e.message;
+                console.error('ONNX Run Error:', e);
+            }
+        };
+        originalImage.src = URL.createObjectURL(file);
+    }
+    
+    // 頁面載入時設定初始狀態
+    window.onload = () => {
+        outputElem.textContent = '狀態: 請點擊按鈕選擇 ONNX 模型檔案。';
+    };
+</script>
+</body>
+</html>
